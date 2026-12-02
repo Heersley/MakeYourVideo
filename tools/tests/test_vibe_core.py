@@ -99,3 +99,19 @@ class VibeTests(unittest.TestCase):
 
     def test_frontend_contract(self):
         subprocess.run(["node", "--test", str(ROOT/"tools/tests/vibe_core.cjs")], cwd=ROOT, check=True)
+
+    def test_centering_metrics_and_threshold(self):
+        import evidence_kit
+        profile = episode.load_profile()
+        centered = evidence_kit.centering_metrics(
+            {"120": [[334, 320, 1106, 424]]}, {"120"}, profile, max_center_offset_px=24
+        )
+        self.assertEqual(centered["canvasCenterX"], 720.0)
+        self.assertEqual(centered["symmetricZone"], [228, 1212])
+        self.assertEqual(centered["meanOffsetPx"], 0.0)
+        self.assertEqual(centered["maxAbsOffsetPx"], 0.0)
+        shifted_boxes = {"120": [[280, 320, 1052, 424]]}
+        measured = evidence_kit.centering_metrics(shifted_boxes, {"120"}, profile)
+        self.assertEqual(measured["meanOffsetPx"], -54.0)
+        with self.assertRaisesRegex(ValueError, "居中偏移超限"):
+            evidence_kit.centering_metrics(shifted_boxes, {"120"}, profile, max_center_offset_px=24)

@@ -19,7 +19,7 @@ function Episode({profile, score}: Props) {
   const clock = frameClock(frame, fps, score, profile);
   return <Fonts folder="fonts">
     <StageBase tokens={stageTokens(profile, score.lighting)}
-      headline={<TextLifecycle clock={clock} x={28} y={95} color="#f2ede4"/>}
+      headline={<TextLifecycle clock={clock} y={95} color="#f2ede4"/>}
       stage={<Diagram progress={clock.beat.id - 1 + clock.progress}/>}
       readout={null}/>
   </Fonts>;

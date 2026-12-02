@@ -4,7 +4,7 @@
 |---|---|
 | Director | 在策划时确认选题、事实和分幕，审看样片与成片并分别登记 `review` 与 `delivery`。 |
 | Architect（主对话总控） | 核查一手来源、物理隐喻与素材授权，将 `beats.json`、`facts_and_sources.md`、初始 `src/manifest.json` 与单期制作方案 **`src/plan.md`** 直接落盘；在单窗口自动流中负责拉起与调度隔离的子 Agent，并统一登记 `handoff` / `approve`。 |
-| Render（隔离执行） | 在零历史聊天污染的独立上下文中读取 `src/plan.md`，固定 `core/vibe 1.2.0` 随片快照，编写 Remotion 画面与立体声微音效，用 `evidence_kit` 提交样片及全片取证，完成定向返工与 `ship`。不在单期渲染内改动 `tools/`、`tools/profiles/`、`core/vibe/`。 |
+| Render（隔离执行） | 在零历史聊天污染的独立上下文中读取 `src/plan.md`，固定 `core/vibe 1.3.0` 随片快照，编写 Remotion 画面与立体声微音效，先过 `audit` 全幕体检再通过 `evidence_kit` 提交带声样片、全幕联系表与离线安全区审片页，完成定向返工与 `ship`。不在单期渲染内改动 `tools/`、`tools/profiles/`、`core/vibe/`。 |
 | Verifier（独立只读复检） | `ship` 完成后以全新只读视角运行 `tools/episode.py verify`、核查交付七件白名单并目视复核封面、联系表与手机缩略图；严格只读，不修改任何文件。 |
 
 公共工具、版本化制作档案与共享底座按需在单独的基建维护会话中迭代并跑通 `tools/tests/` 回归，不再常驻独立的运维 Agent。

@@ -6,6 +6,10 @@ const semver = require('semver');
 const BANNED_FONT_GLOBAL_RE =
   /\b(?:Microsoft\s+YaHei|STZhongsong|SimHei|SimSun|NSimSun)\b|微软雅黑|华文中宋/i;
 const BANNED_FONT_CONTEXT_RE = /(?:新?宋体|黑体)/;
+const BANNED_COPY_RE = /(?:示意\s*[·・•\-—]\s*非按比例|仅供参考|教学示例|非按比例示意|免责声明)/;
+const PRECOMPOSED_SUBSUP_RE = /[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓ⁰¹⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿᵏ]/;
+const MATH_OPERATOR_RE = /[∂∇∫∑∮∏‖≪≫∀∃∈∉⊂⊃∪∩]|[\u{1D400}-\u{1D7FF}]/u;
+const LATEX_FONT_RE = /Latin\s+Modern\s+Math|latinmodern-math|LM\s+Roman|lmroman/i;
 
 function unwrapExpr(node) {
   let cur = node;
@@ -145,24 +149,57 @@ function formatLocation(sf, node, baseDir) {
 function lintSourceFile(sf, baseDir) {
   const errors = [];
   const warnings = [];
+  const mathHits = [];
+  let hasLatexFont = false;
   const constMap = collectConstObjects(sf);
   const {springIds, remotionNamespaces} = collectRemotionSpringSymbols(sf);
 
-  function checkStringNode(node, text) {
-    const globalMatch = BANNED_FONT_GLOBAL_RE.exec(text);
-    if (globalMatch) {
-      errors.push(
-        `${formatLocation(sf, node, baseDir)} 禁止使用系统回退字体 "${globalMatch[0]}"（须使用离线四族字体）。`
-      );
-      return;
+  function checkTextContent(node, text, checkFonts) {
+    if (!text) return;
+    if (LATEX_FONT_RE.test(text)) hasLatexFont = true;
+    if (checkFonts) {
+      const globalMatch = BANNED_FONT_GLOBAL_RE.exec(text);
+      if (globalMatch) {
+        errors.push(
+          `${formatLocation(sf, node, baseDir)} 禁止使用系统回退字体 "${globalMatch[0]}"（须使用离线四族字体）。`
+        );
+        return;
+      }
+      if (
+        (/font-family\s*:/i.test(text) || isFontContext(node)) &&
+        BANNED_FONT_CONTEXT_RE.test(text)
+      ) {
+        const m = BANNED_FONT_CONTEXT_RE.exec(text);
+        errors.push(
+          `${formatLocation(sf, node, baseDir)} 字体声明中禁止使用系统字体 "${m[0]}"（须使用离线四族字体）。`
+        );
+      }
     }
-    if (
-      (/font-family\s*:/i.test(text) || isFontContext(node)) &&
-      BANNED_FONT_CONTEXT_RE.test(text)
-    ) {
-      const m = BANNED_FONT_CONTEXT_RE.exec(text);
+    const copyMatch = BANNED_COPY_RE.exec(text);
+    if (copyMatch) {
       errors.push(
-        `${formatLocation(sf, node, baseDir)} 字体声明中禁止使用系统字体 "${m[0]}"（须使用离线四族字体）。`
+        `${formatLocation(sf, node, baseDir)} 禁止画面免责/防御性角标文案 "${copyMatch[0]}"（见 docs/STYLE_B_SILENT_VIBE.md）。`
+      );
+    }
+    const subMatch = PRECOMPOSED_SUBSUP_RE.exec(text);
+    if (subMatch) {
+      errors.push(
+        `${formatLocation(sf, node, baseDir)} 禁止使用预组合上下标字符 "${subMatch[0]}"（latinmodern-math 缺失，须改用 MathML <msub>/<msup>）。`
+      );
+    }
+    const mathMatch = MATH_OPERATOR_RE.exec(text);
+    if (mathMatch) {
+      mathHits.push({loc: formatLocation(sf, node, baseDir), symbol: mathMatch[0]});
+    }
+  }
+
+  function checkStrokeWidth(node, expr) {
+    const val = unwrapExpr(expr);
+    if (!val || !ts.isNumericLiteral(val)) return;
+    const num = Number(val.text);
+    if (num > 0 && num < 2.5) {
+      warnings.push(
+        `${formatLocation(sf, node, baseDir)} strokeWidth=${num} 低于 2K 手机 L3 线宽下限 2.5px（纯低透明环境装饰可忽略）。`
       );
     }
   }
@@ -241,7 +278,19 @@ function lintSourceFile(sf, baseDir) {
       ts.isTemplateMiddle(node) ||
       ts.isTemplateTail(node)
     ) {
-      checkStringNode(node, node.text);
+      checkTextContent(node, node.text, true);
+    } else if (ts.isJsxText(node)) {
+      checkTextContent(node, node.text, false);
+    } else if (ts.isJsxAttribute(node)) {
+      const attrName = node.name && node.name.text;
+      if (attrName === 'strokeWidth' && node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+        checkStrokeWidth(node, node.initializer.expression);
+      }
+    } else if (ts.isPropertyAssignment(node)) {
+      const propName = getPropName(node.name);
+      if (propName === 'strokeWidth') {
+        checkStrokeWidth(node, node.initializer);
+      }
     } else if (ts.isCallExpression(node) && (springIds.size || remotionNamespaces.size)) {
       const callee = unwrapExpr(node.expression);
       const isDirectSpring = ts.isIdentifier(callee) && springIds.has(callee.text);
@@ -258,7 +307,7 @@ function lintSourceFile(sf, baseDir) {
   }
 
   walk(sf);
-  return {errors, warnings};
+  return {errors, warnings, mathHits, hasLatexFont};
 }
 
 function lintProgram(program, entryFile, baseDir) {
@@ -266,6 +315,8 @@ function lintProgram(program, entryFile, baseDir) {
   const vendorVibeDir = path.join(path.dirname(path.resolve(entryFile)), 'vendor', 'vibe') + path.sep;
   const errors = [];
   const warnings = [];
+  const allMathHits = [];
+  let hasLatexFont = false;
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     const resolved = path.resolve(sf.fileName);
@@ -275,6 +326,14 @@ function lintProgram(program, entryFile, baseDir) {
     const res = lintSourceFile(sf, baseDir);
     errors.push(...res.errors);
     warnings.push(...res.warnings);
+    allMathHits.push(...res.mathHits);
+    if (res.hasLatexFont) hasLatexFont = true;
+  }
+  if (allMathHits.length && !hasLatexFont) {
+    const sample = allMathHits.slice(0, 3).map(h => `${h.loc}("${h.symbol}")`).join(', ');
+    errors.push(
+      `[LaTeX] 源码包含数学公式运算符（${sample}），但未配置离线正统 LaTeX 数学字体（Latin Modern Math / LM Roman + MathML）；严禁用普通衬线/等宽/无衬线字体拼凑公式。`
+    );
   }
   return {errors, warnings};
 }

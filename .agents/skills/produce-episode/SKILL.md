@@ -66,8 +66,8 @@ description: >-
 
 收到 Render 子 Agent 的快审汇报后：
 
-1. 用 `read_file` 核对 `src/review/preview_qc.json` 的 `passed` 与核心实测项；若未通过或存在明显硬伤，先用 `send_message` 打回 Render 子 Agent 修完，再呈交导演。
-2. 将 `src/review/preview.mp4`、`prop.png`、`trail.png`、`climax.png`、`phone.png` 路径与 QC 摘要呈交导演，**停等导演明确原话**。
+1. 用 `read_file` 核对 `src/review/preview_qc.json` 的 `passed`、`stageAudit` 与核心实测项；若未通过或存在明显裁切/重叠硬伤，先用 `send_message` 打回 Render 子 Agent 修完，再呈交导演。
+2. 将 `src/review/review_board.html`（离线安全区审片页）、`src/review/preview.mp4`、`prop.png`、`trail.png`、`climax.png`、`phone.png`、`preview_contact_sheet.png` 路径与 QC 摘要呈交导演，**停等导演明确原话**。
 3. 按导演原话分流：
    - **画面 / 动效 / 排版 / 音频返工**：
      1. 主对话执行 `python -B tools/episode.py handoff $ep --owner Render --scope <幕号或范围> --protect '<保护项>' --note '<导演原话>' --evidence src/review/preview.mp4`；

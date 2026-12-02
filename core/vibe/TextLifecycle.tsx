@@ -14,7 +14,7 @@ export function needsMicrospace(a: string, b: string) {
 }
 
 export function textSize(length: number, secondary: boolean) {
-  return secondary ? 76 : length <= 7 ? 104 : length <= 9 ? 98 : 90;
+  return secondary ? 76 : length <= 7 ? 104 : length <= 9 ? 96 : length === 10 ? 88 : 76;
 }
 
 export function characterState(clock: FrameClock, index: number, length: number, row = 0, rows = 1) {
@@ -33,12 +33,15 @@ export function characterState(clock: FrameClock, index: number, length: number,
     filter: 'none', x, y, shadows: ghosts.map(peak => peak * envelope)};
 }
 
-export function TextLifecycle({clock, lines = clock.beat.lines, x = 0, y = 0,
-                              primaryLine = 0, accent = '#E2C17A', color = 'inherit'}: {
-  clock: FrameClock; lines?: readonly string[]; x?: number; y?: number; primaryLine?: number;
-  color?: string; accent?: string;
+export function TextLifecycle({clock, lines = clock.beat.lines, x = 0, y = 0, width,
+                              align = 'center', primaryLine = 0, accent = '#E2C17A', color = 'inherit'}: {
+  clock: FrameClock; lines?: readonly string[]; x?: number; y?: number; width?: number | string;
+  align?: 'center' | 'left'; primaryLine?: number; color?: string; accent?: string;
 }) {
-  return <div style={{position: 'absolute', left: Math.round(x), top: Math.round(y),
+  const centered = align === 'center';
+  const boxWidth = typeof width === 'number' ? Math.round(width) : width ?? (centered ? '100%' : undefined);
+  return <div style={{position: 'absolute', left: Math.round(x), top: Math.round(y), width: boxWidth,
+    display: 'flex', flexDirection: 'column', alignItems: centered ? 'center' : 'flex-start',
     fontFamily: '"Source Serif 4", "ChillJinshuSong"', lineHeight: 1.45, letterSpacing: '0.06em', color}}>
     {lines.map((line, row) => {
       const glyphs = Array.from(line.replace(/[【】]/g, ''));

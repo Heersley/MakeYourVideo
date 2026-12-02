@@ -25,10 +25,11 @@
 ```powershell
 & $python -B tools/episode.py snapshot $ep
 & $python -B tools/episode.py preflight $ep --mode preview
+& $python -B tools/episode.py audit $ep
 & $python -B tools/episode.py preview $ep
 ```
 
-`snapshot` 固定公共原语。示例初始化已经执行这一步。样片、混音报告、关键静帧、手机缩略图及取证报告进入 `src/review/`。导演看完样片后，用实际确认意见登记 `review`。
+`snapshot` 固定公共原语（`core/vibe 1.3.0`，默认对称中轴 `x=720` / 槽宽 `984px`）。示例初始化已经执行这一步。`audit` 在不渲染视频的前提下（~10 秒）多进程核验全片所有幕的离线字体、阅读窗零差、非硬切接缝、居中偏移与严格 `stageAudit`（文字裁切、重叠、2K 读数 `< 40px`），并提前输出带幕号标头与异常红标的 `src/review/preview_contact_sheet.png`；`preview` 会自动先跑该体检（失败即零帧停机，通过时复用 `audit_cache` 零重复抓取），随后采用多浏览器进程并发流式编码生成样片，将样片、混音报告、关键静帧、手机缩略图、全幕联系表、离线安全区审片页 `src/review/review_board.html` 及取证报告写入 `src/review/`。导演看完样片后，用实际确认意见登记 `review`。
 
 ```powershell
 & $python -B tools/episode.py approve $ep --gate review --note '<实际样片确认意见>'
@@ -45,4 +46,4 @@
 & $python -B tools/episode.py status $ep
 ```
 
-样片批准绑定本期内容，包括分幕、渲染源码、实际素材目录、底座快照、微音效、配乐与节拍、基准增益和档案。改动这些内容后重新提交样片。已有意见可用 `handoff` 和 `resolve` 登记及关闭。需要分步运行、继续已有候选或后台托管时，参数见 `python -B tools/episode.py --help`。
+样片批准绑定本期内容，包括分幕、渲染源码、实际素材目录、底座快照、微音效、配乐与节拍、基准增益和档案。改动这些内容后重新提交样片。已有意见可用 `handoff` 和 `resolve` 登记及关闭；返工期间带着开放 `handoff` 意见可直接重跑 `audit` 与 `preview` 验证修复，再拿新证据执行 `resolve` 结案（`full` / `ship` / `finish` / `approve` 仍严格拦截未关闭意见）。需要分步运行、继续已有候选、独立生成审片页（`python -B tools/review_board.py $ep`）或后台托管时，参数见 `python -B tools/episode.py --help`。

@@ -30,19 +30,21 @@ def workspace():
     return tempfile.TemporaryDirectory(dir=folder)
 
 
-def build_plan(root, frames=3, width=160, height=120):
+def build_plan(root, frames=3, width=160, height=120, concurrency=1):
     (root/"run").mkdir(parents=True, exist_ok=True)
     (root/"public").mkdir(exist_ok=True)
     (root/"entry.tsx").write_text(
         'import {Composition, registerRoot, useCurrentFrame} from "remotion";\n'
         'const Comp = () => {const f = useCurrentFrame();\n'
-        '  return <div style={{width:%d,height:%d,background:"#123456",color:"#fff"}}>{f}</div>;};\n'
+        '  return <div style={{width:%d,height:%d,background:"#123456",color:"#fff"}}>'
+        '<div style={{position:"absolute",left:4+f*4,top:10,width:20,height:20,background:"#e2c17a"}}/>'
+        '{f}</div>;};\n'
         'const Root = () => <Composition id="T" component={Comp} durationInFrames={%d}'
         ' fps={30} width={%d} height={%d} />;\n'
         'registerRoot(Root);\n' % (width, height, frames, width, height), "utf-8")
     plan = {"entry": str((root/"entry.tsx").resolve()), "publicDir": str((root/"public").resolve()),
             "composition": "T", "width": width, "height": height, "fps": 30, "frames": frames,
-            "scale": 1, "concurrency": 1, "inputProps": {}, "timeline": {"frames": list(range(frames))},
+            "scale": 1, "concurrency": concurrency, "inputProps": {}, "timeline": {"frames": list(range(frames))},
             "work": str((root/"run").resolve()), "ffmpeg": episode.locate_tools()[0],
             "renderConfig": {"encoder": "libx264", "profile": "high", "level": "5.1",
                              "pixFmt": "yuv420p", "colorSpace": "bt709", "crf": 16,
@@ -52,8 +54,8 @@ def build_plan(root, frames=3, width=160, height=120):
 
 
 class RenderTransportTests(unittest.TestCase):
-    def render(self, root, env=None):
-        return subprocess.run(["node", str(RENDER), str(root/"plan.json"), "--transport=cdp-pipe"],
+    def render(self, root, env=None, transport="cdp-pipe"):
+        return subprocess.run(["node", str(RENDER), str(root/"plan.json"), f"--transport={transport}"],
                               cwd=ROOT, capture_output=True, text=True, timeout=300, env=env)
 
     @unittest.skipUnless(media_tests_enabled(), skip_reason())
@@ -159,6 +161,104 @@ class RenderTransportTests(unittest.TestCase):
             self.assertEqual(record["exitCode"], 1)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+    @unittest.skipUnless(media_tests_enabled(), skip_reason())
+    def test_cdp_pipe_multiprocess_preserves_frame_order_and_isolation(self):
+        import cv2
+        import numpy as np
+        with workspace() as tmp:
+            root = Path(tmp)
+            build_plan(root, frames=6, concurrency=3)
+            run = self.render(root, transport="cdp-pipe")
+            self.assertEqual(run.returncode, 0, run.stderr[-1500:])
+            frames = [root/"run"/f"frame-{i}.png" for i in range(6)]
+            self.assertTrue(all(p.is_file() for p in frames))
+            # Verify each frame rendered distinctly and matches exact MP4 frame order!
+            cap = cv2.VideoCapture(str(root/"run/picture.mp4"))
+            try:
+                decoded = []
+                while True:
+                    ok, img = cap.read()
+                    if not ok:
+                        break
+                    decoded.append(img)
+            finally:
+                cap.release()
+            self.assertEqual(len(decoded), 6)
+            # The moving gold block shifts +4px right every frame; verify centroid increases monotonically
+            xs = []
+            for i in range(6):
+                png = cv2.imdecode(np.fromfile(frames[i], np.uint8), cv2.IMREAD_COLOR)
+                # Gold block BGR ~(122, 193, 226): high R channel (>180)
+                _, cols = np.where(png[:, :, 2] > 180)
+                self.assertGreater(len(cols), 100, f"missing marker at frame {i}")
+                xs.append(float(cols.mean()))
+            for i in range(5):
+                self.assertGreater(xs[i + 1], xs[i] + 2.0, f"frame order mismatch: {xs}")
+            # Worker launch logs exist for all 3 processes
+            for name in ("chrome-launch.json", "chrome-launch-w1.json", "chrome-launch-w2.json"):
+                info = json.loads((root/"run"/name).read_text("utf-8"))
+                self.assertEqual(info["exitCode"], 0, name)
+
+    @unittest.skipUnless(media_tests_enabled(), skip_reason())
+    def test_remotion_multibrowser_renders_ordered_stream(self):
+        import cv2
+        import numpy as np
+        with workspace() as tmp:
+            root = Path(tmp)
+            build_plan(root, frames=18, concurrency=2)
+            run = self.render(root, transport="remotion")
+            self.assertEqual(run.returncode, 0, run.stderr[-1500:])
+            cap = cv2.VideoCapture(str(root/"run/picture.mp4"))
+            try:
+                count = 0
+                while cap.read()[0]:
+                    count += 1
+            finally:
+                cap.release()
+            self.assertEqual(count, 18)
+            xs = []
+            for i in (0, 5, 11, 17):
+                png = cv2.imdecode(np.fromfile(root/"run"/f"frame-{i}.png", np.uint8), cv2.IMREAD_COLOR)
+                _, cols = np.where(png[:, :, 2] > 180)
+                xs.append(float(cols.mean()))
+            self.assertEqual(xs, sorted(xs))
+            self.assertGreater(xs[-1] - xs[0], 40.0)
+
+    def test_ordered_pipe_sliding_window_never_deadlocks(self):
+        # Adversarial out-of-order burst exceeding windowSize (frames 1..15 arrive
+        # before frame 0, then 16..29 arrive before 15, etc.) must complete in order.
+        script = r"""
+const {EventEmitter} = require('node:events');
+const {createOrderedPipe} = require(process.argv[1]);
+const written = [];
+const stdin = new EventEmitter();
+stdin.write = (buf) => { written.push(buf.readUInt32BE(0)); return true; };
+stdin.end = () => {};
+const ff = new EventEmitter();
+ff.stdin = stdin;
+(async () => {
+  const total = 80;
+  const pipe = createOrderedPipe(ff, total, new Set(), '.', null, 6);
+  const workers = 6;
+  await Promise.all(Array.from({length: workers}, async (_, w) => {
+    for (let f = w; f < total; f += workers) {
+      if (w === 0) await new Promise(r => setTimeout(r, 4));
+      const buf = Buffer.alloc(4);
+      buf.writeUInt32BE(f, 0);
+      await pipe.push(f, buf);
+    }
+  }));
+  await pipe.end();
+  if (written.length !== total) throw Error('count ' + written.length);
+  for (let i = 0; i < total; i++) if (written[i] !== i) throw Error('order ' + i);
+  console.log('OK:' + written.length);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", script, str(RENDER)], cwd=ROOT,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK:80", proc.stdout)
 
 
 if __name__ == "__main__":

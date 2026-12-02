@@ -328,7 +328,7 @@ def preflight(ep, mode, concurrency=None):
     return spec, ffmpeg
 
 
-JOB_ACTIONS = ("snapshot", "preview", "full", "remix", "finish", "verify", "ship")
+JOB_ACTIONS = ("snapshot", "audit", "preview", "full", "remix", "finish", "verify", "ship")
 _JOB = None
 
 
@@ -515,13 +515,14 @@ class MixLevelError(ValueError):
                          f"{diagnostic['true_peak_dbtp']:.2f} dBTP，run={work}")
 
 
-def produce(ep, mode, args, work=None, gain=None):
+def produce(ep, mode, args, work=None, gain=None, work_dir=None):
     current = state(ep)
-    # 样片本身是 review 门禁的输入，只有全片必须先签 review。
+    # 样片本身是 review 门禁的输入，只有全片必须先签 review 且清零待办意见；
+    # 带着待办意见返工时允许直接重跑 preview 验证修复，再拿新样片结案 resolve。
     gate = "review" if mode == "full" else None
     if gate and gate not in current["approved"]:
         raise ValueError("需要有效的 review 样片批准")
-    if current["pending"]:
+    if mode == "full" and current["pending"]:
         raise ValueError("仍有开放的导演意见: " + ", ".join(current["pending"]))
     manifest = read(ep/"src/manifest.json")
     approved_inputs = bindings(ep, "review")
@@ -535,8 +536,8 @@ def produce(ep, mode, args, work=None, gain=None):
         raise ValueError("BGM 增益必须有限")
     if work is None:
         spec, ffmpeg = preflight(ep, mode, args.concurrency)
-        work = within(ep, ".work/" + uuid.uuid4().hex)
-        work.mkdir(parents=True)
+        work = work_dir if work_dir is not None else within(ep, ".work/" + uuid.uuid4().hex)
+        work.mkdir(parents=True, exist_ok=True)
         print(f"[episode] work={work}", file=sys.stderr, flush=True)
         job_touch(stage="render", runDir=str(work.relative_to(ep)))
         spec.update(ffmpeg=ffmpeg, work=str(work), approved=approved_inputs,
@@ -718,10 +719,24 @@ def ship(ep, args, parser):
             "hardware": qc["checks"].get("decoder")}
 
 
+def run_audit(ep, args):
+    """Fail-fast pre-render audit: TS + AST lint + full-timeline DOM/seam/reading/stageAudit (~10s, no MP4)."""
+    preflight(ep, "preview", args.concurrency)
+    manifest = read(ep / "src/manifest.json")
+    if not manifest.get("evidenceScript"):
+        return {"passed": True, "audit": None, "note": "manifest 未声明 evidenceScript，仅完成静态 preflight"}
+    work = within(ep, ".work/" + uuid.uuid4().hex)
+    work.mkdir(parents=True)
+    job_touch(stage="audit", runDir=str(work.relative_to(ep)))
+    run_evidence(ep, "audit", work, manifest)
+    report = read(work / "audit_report.json")
+    return {"passed": bool(report.get("passed")), "work": str(work), "audit": report}
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["status","snapshot","handoff","resolve","approve","plan",
-                                           "preflight","preview","full","remix","finish","verify","ship",
+                                           "preflight","audit","preview","full","remix","finish","verify","ship",
                                            "job","job-run"])
     parser.add_argument("episode", type=Path)
     parser.add_argument("--work", type=Path)
@@ -804,8 +819,10 @@ def execute(args, ep, parser):
             parser.error("关闭一条开放意见需要 --request、--note、--evidence")
         return record(ep,{"kind":"resolved","request":args.request,"note":args.note,
                           "evidence":{args.evidence:sha256_file(within(ep,args.evidence))}})
-    if current["pending"] and args.action != "preview" and not (args.action == "remix" and args.mode == "preview"):
+    if current["pending"] and args.action not in ("preview", "audit") and not (args.action == "remix" and args.mode == "preview"):
         raise ValueError("仍有开放的导演意见: " + ", ".join(current["pending"]))
+    if args.action == "audit":
+        return run_audit(ep, args)
     if args.action == "approve":
         if args.gate in ("topic", "facts"):
             # 旧调用兼容：历史卡点只留痕，不再阻断任何动作。
@@ -841,9 +858,19 @@ def execute(args, ep, parser):
                 "next": "导演快审" if args.mode == "preview" else "单期布局实测及 finish"}
     if args.action in ("preview", "full"):
         work = within(within(ep, ".work"), args.work.resolve()) if args.work else None
-        result = produce(ep, args.action, args, work=work)
+        work_dir = None
+        manifest = read(ep/"src/manifest.json")
+        if args.action == "preview" and work is None and manifest.get("evidenceScript"):
+            # Fail-fast pre-render gate: run TS/AST preflight + full-timeline DOM/seam/
+            # reading/stageAudit (~10s) BEFORE rendering a single frame of preview.mp4.
+            # Captured PNGs + dom.json are cached in work_dir/audit_cache and reused below.
+            preflight(ep, "preview", args.concurrency)
+            work_dir = within(ep, ".work/" + uuid.uuid4().hex)
+            work_dir.mkdir(parents=True)
+            job_touch(stage="audit", runDir=str(work_dir.relative_to(ep)))
+            run_evidence(ep, "audit", work_dir, manifest)
+        result = produce(ep, args.action, args, work=work, work_dir=work_dir)
         if args.action == "preview":
-            manifest = read(ep/"src/manifest.json")
             if run_evidence(ep, "preview", result["work"], manifest):
                 qc = read(within(ep, "src/review/preview_qc.json"))
                 if (qc.get("media_sha256") != sha256_file(result["destination"])

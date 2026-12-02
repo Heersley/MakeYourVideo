@@ -105,16 +105,19 @@ $ep = "output/evergreen_vibe/$(Get-Date -Format yyyy-MM-dd)/01_diameter"
 & $python -B examples/diameter/prepare.py $ep
 ```
 
-初始化成功后，预检并制作样片。
+初始化成功后，预检、全幕快检并制作样片。
 
 ```powershell
 & $python -B tools/episode.py preflight $ep --mode preview
+if ($LASTEXITCODE -eq 0) {
+    & $python -B tools/episode.py audit $ep
+}
 if ($LASTEXITCODE -eq 0) {
     & $python -B tools/episode.py preview $ep
 }
 ```
 
-示例会生成 30 秒、720×1280、30 fps 的带声样片。打开本期 `src/review/preview.mp4`，在同目录查看道具特写、文字尾迹、高潮静帧、手机缩略图和 `preview_qc.json`。
+`audit` 会在渲前快速体检全片所有幕的字体、阅读窗、非硬切接缝、居中偏移与中层 DOM 裁切/重叠；`preview` 会自动先执行该拦截（通过时复用缓存），采用多浏览器进程并发流式编码生成 30 秒、720×1280、30 fps 的带声样片。打开本期 `src/review/review_board.html`（零外链离线安全区审片页）即可同屏审看 `preview.mp4`、道具特写、文字尾迹、高潮静帧、360px 手机缩略图、全幕 `preview_contact_sheet.png` 与 `preview_qc.json`。
 
 ### 4. 换成自己的题材
 

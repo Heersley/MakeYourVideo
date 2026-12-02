@@ -154,6 +154,38 @@ class StaticLintTests(unittest.TestCase):
         self.assertIn("[vibe-lint][WARN]", proc.stderr)
         self.assertNotIn("[vibe-lint][ERROR]", proc.stderr)
 
+    def test_blocks_non_latex_math_precomposed_subsup_and_banned_copy(self):
+        # Math operator without Latin Modern Math / LM Roman must fail
+        no_latex = run_check_entry('export const eq = "∂u/∂t + (u·∇)u = -∇p";\n')
+        self.assertNotEqual(no_latex.returncode, 0)
+        self.assertIn("[LaTeX]", no_latex.stderr)
+
+        # Same math operator WITH offline Latin Modern Math configured must pass
+        with_latex = run_check_entry(
+            'export const FONT = "Latin Modern Math";\n'
+            'export const eq = "∂u/∂t + (u·∇)u = -∇p";\n'
+        )
+        self.assertEqual(with_latex.returncode, 0, with_latex.stderr)
+
+        # Precomposed sub/superscript glyphs missing in latinmodern-math must fail
+        precomp = run_check_entry(
+            'export const FONT = "Latin Modern Math";\n'
+            'export const s = "x₀ + 10⁻⁴";\n'
+        )
+        self.assertNotEqual(precomp.returncode, 0)
+        self.assertIn("预组合上下标", precomp.stderr)
+
+        # Defensive/disclaimer watermark copy must fail
+        disclaimer = run_check_entry('export const note = "示意 · 非按比例";\n')
+        self.assertNotEqual(disclaimer.returncode, 0)
+        self.assertIn("免责", disclaimer.stderr)
+
+        # Thin strokeWidth < 2.5px warns without failing
+        thin = run_check_entry('export const s = {strokeWidth: 1.5};\n')
+        self.assertEqual(thin.returncode, 0, thin.stderr)
+        self.assertIn("[vibe-lint][WARN]", thin.stderr)
+        self.assertNotIn("[vibe-lint][ERROR]", thin.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ const net = require('node:net');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {pathToFileURL} = require('node:url');
+const {performance} = require('node:perf_hooks');
 
 
 function encoderArgs(plan) {
@@ -45,8 +46,19 @@ function probeLoopback(timeout = 200) {
 
 
 function findChrome() {
-  // Prefer an explicit path, then system Chrome and Edge, then per-user Chrome.
+  // Explicit override first, then Remotion's lightweight bundled headless shell
+  // (faster startup, lower RAM, matches the Remotion runtime), then system Chrome/Edge.
+  let bundledHeadless = null;
+  try {
+    const remotionNodeModules = path.resolve(require.resolve('@remotion/renderer/package.json'), '../../..');
+    bundledHeadless = path.join(
+      remotionNodeModules,
+      '.remotion/chrome-headless-shell/win64/chrome-headless-shell-win64/chrome-headless-shell.exe'
+    );
+  } catch {}
   const candidates = [process.env.VIBE_CHROME,
+    bundledHeadless,
+    path.join(path.resolve(__dirname, '..'), 'node_modules/.remotion/chrome-headless-shell/win64/chrome-headless-shell-win64/chrome-headless-shell.exe'),
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe')];
@@ -61,11 +73,11 @@ function findChrome() {
 // desktop sandbox that handler cannot write %LOCALAPPDATA%/%TEMP% and the whole
 // browser dies with exit 4294930433 (-36863) before any page loads. Every
 // writable location is therefore redirected into the run directory, and the
-// crash reporter is disabled for the run.
+// crash reporter is disabled outright.
 const CHROME_SANDBOX_ENV = ['LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME'];
 
-async function prepareChromeTemp(plan) {
-  const root = path.join(plan.work, 'chrome_tmp');
+async function prepareChromeTemp(plan, workerTag = null) {
+  const root = workerTag ? path.join(plan.work, 'chrome_tmp', workerTag) : path.join(plan.work, 'chrome_tmp');
   const dirs = {local: path.join(root, 'local'), roaming: path.join(root, 'roaming'),
     temp: path.join(root, 'tmp'), config: path.join(root, 'config'),
     cache: path.join(root, 'cache'), profile: path.join(root, 'profile'),
@@ -77,10 +89,20 @@ async function prepareChromeTemp(plan) {
 }
 
 function chromeArgs(dirs) {
+  // Keep GPU compositing enabled with deterministic CPU Skia rasterization:
+  // pure software compositing (--disable-gpu) can shift 256px tile seams under
+  // CSS camera transforms, while --disable-gpu-rasterization eliminates tile
+  // drift and matches headless-shell's Remotion flags. VIBE_DISABLE_GPU=1 is
+  // retained as an explicit escape hatch for GPU-less environments.
+  const gpuFlags = process.env.VIBE_DISABLE_GPU === '1'
+    ? ['--disable-gpu']
+    : ['--disable-skia-graphite', '--disable-gpu-rasterization', '--ignore-gpu-blocklist'];
   return ['--headless', '--no-sandbox', '--disable-crash-reporter-for-testing', '--disable-breakpad',
     '--no-crash-upload', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions', '--allow-file-access-from-files',
-    '--disable-gpu', '--hide-scrollbars', '--mute-audio',
+    ...gpuFlags,
+    '--font-render-hinting=none', '--force-color-profile=srgb',
+    '--hide-scrollbars', '--mute-audio',
     '--user-data-dir=' + dirs.profile, '--crash-dumps-dir=' + dirs.crash,
     '--remote-debugging-pipe', 'about:blank'];
 }
@@ -181,26 +203,37 @@ async function waitReady(cdp, sessionId, timeout = 90000) {
     if (error) throw Error('Pipe page error: ' + error);
     if (await evaluate(cdp, sessionId,
       'window.remotion_renderReady === true && document.fonts.status === "loaded"')) return;
-    await sleep(25);
+    await sleep(20);
   }
   throw Error('Timed out waiting for the composition');
 }
 
+// Single-roundtrip frame seek: remotion_setFrame() synchronously calls
+// delayRender() which sets window.remotion_renderReady = false until React
+// commits and all delayRender handles resolve. Waiting for renderReady +
+// document.fonts.ready + requestAnimationFrame eliminates the old 80ms/frame
+// polling spin while staying race-free.
 async function seek(cdp, sessionId, frame, composition) {
-  await cdp.send('Runtime.evaluate', {expression:
-    'window.remotion_setFrame(' + frame + ', ' + JSON.stringify(composition) + ', 0)',
-    returnByValue: true}, sessionId);
-  const start = Date.now();
-  let pending = false;
-  while (Date.now() - start < 10000) {
-    const {error, ready} = await evaluate(cdp, sessionId,
-      '({error: window.remotion_cancelledError, ready: window.remotion_renderReady})');
-    if (error) throw Error(error);
-    if (ready === false) pending = true;
-    if (ready === true && (pending || Date.now() - start > 80)) return;
-    await sleep(10);
-  }
-  throw Error('Frame ' + frame + ' did not settle');
+  const expr = `(new Promise((resolve, reject) => {
+    const deadline = Date.now() + 30000;
+    try {
+      window.remotion_setFrame(${frame}, ${JSON.stringify(composition)}, 0);
+    } catch (e) {
+      return reject(e);
+    }
+    const check = () => {
+      const err = window.remotion_cancelledError || document.documentElement.getAttribute("data-pipe-error");
+      if (err) return reject(new Error(String(err)));
+      if (window.remotion_renderReady === true) {
+        Promise.resolve(document.fonts.ready).then(() => requestAnimationFrame(() => resolve(true)), reject);
+        return;
+      }
+      if (Date.now() > deadline) return reject(new Error("Frame ${frame} did not settle"));
+      setTimeout(check, 2);
+    };
+    queueMicrotask(check);
+  }))`;
+  await evaluate(cdp, sessionId, expr);
 }
 
 async function writeHarness(plan, serveUrl) {
@@ -241,18 +274,15 @@ window.addEventListener('unhandledrejection', e => document.documentElement.setA
 }
 
 
-async function withPipePage(plan, usePage) {
-  const {bundle} = require('@remotion/bundler');
-  const serveUrl = await bundle({entryPoint: plan.entry, publicDir: plan.publicDir,
-    outDir: path.join(plan.work, 'bundle')});
-  const harness = await writeHarness(plan, serveUrl);
-  const chrome = findChrome();
-  const sandbox = await prepareChromeTemp(plan);
+async function startPipeWorker(plan, harness, chrome, index, totalWorkers) {
+  const tag = totalWorkers > 1 && index > 0 ? 'w' + index : null;
+  const sandbox = await prepareChromeTemp(plan, tag);
   const launch = {executable: chrome, args: chromeArgs(sandbox.dirs), startedAt: new Date().toISOString(),
     tempRoot: sandbox.root, sandboxEnv: Object.fromEntries(CHROME_SANDBOX_ENV.map(key => [key, sandbox.env[key]])),
     exitCode: null, signal: null, spawnError: null, stderrTail: ''};
-  const launchFile = path.join(plan.work, 'chrome-launch.json');
-  const stderrFile = path.join(plan.work, 'chrome-stderr.log');
+  const suffix = index === 0 ? '' : '-w' + index;
+  const launchFile = path.join(plan.work, 'chrome-launch' + suffix + '.json');
+  const stderrFile = path.join(plan.work, 'chrome-stderr' + suffix + '.log');
   const record = () => {
     try {fsSync.writeFileSync(launchFile, JSON.stringify(launch, null, 2));} catch {}
   };
@@ -278,6 +308,14 @@ async function withPipePage(plan, usePage) {
     record();
   });
   const cdp = new PipeCDP(child, () => launch);
+  const close = async () => {
+    try {await cdp.send('Browser.close');} catch {}
+    await waitExit(child, () => Boolean(launch.endedAt));
+    if (!launch.endedAt) {
+      try {child.kill();} catch {}
+      await waitExit(child, () => Boolean(launch.endedAt), 5000);
+    }
+  };
   try {
     const {targetInfos} = await cdp.send('Target.getTargets');
     const page = targetInfos.find(target => target.type === 'page') ||
@@ -299,7 +337,7 @@ async function withPipePage(plan, usePage) {
           'keys:Object.keys(window).filter(k=>k.indexOf("remotion_")===0).slice(0,12)})');
         throw Error('Remotion bundle did not expose setBundleMode: ' + info);
       }
-      await sleep(25);
+      await sleep(20);
     }
     await evaluate(cdp, sessionId, 'window.remotion_setBundleMode(' + JSON.stringify({
       type: 'composition', compositionName: plan.composition,
@@ -307,54 +345,215 @@ async function withPipePage(plan, usePage) {
       compositionDurationInFrames: plan.frames, compositionFps: plan.fps,
       compositionHeight: plan.height, compositionWidth: plan.width}) + ')');
     await waitReady(cdp, sessionId);
-    return await usePage(cdp, sessionId);
-  } finally {
-    try {await cdp.send('Browser.close');} catch {}
-    await waitExit(child, () => Boolean(launch.endedAt));
-    if (!launch.endedAt) {
-      try {child.kill();} catch {}
-      await waitExit(child, () => Boolean(launch.endedAt), 5000);
-    }
+    return {index, cdp, sessionId, close, launch};
+  } catch (error) {
+    await close();
+    throw error;
   }
+}
+
+async function withPipePool(plan, workerCount, usePool) {
+  const {bundle} = require('@remotion/bundler');
+  const serveUrl = await bundle({entryPoint: plan.entry, publicDir: plan.publicDir,
+    outDir: path.join(plan.work, 'bundle')});
+  const harness = await writeHarness(plan, serveUrl);
+  const chrome = findChrome();
+  const count = Math.max(1, workerCount || 1);
+  const started = [];
+  const results = await Promise.allSettled(
+    Array.from({length: count}, (_, i) => startPipeWorker(plan, harness, chrome, i, count).then(w => {
+      started.push(w);
+      return w;
+    }))
+  );
+  const rejected = results.find(item => item.status === 'rejected');
+  if (rejected) {
+    await Promise.allSettled(started.map(w => w.close()));
+    throw rejected.reason;
+  }
+  const pool = results.map(item => item.value);
+  try {
+    return await usePool(pool);
+  } finally {
+    await Promise.allSettled(pool.map(w => w.close()));
+  }
+}
+
+async function withPipePage(plan, usePage) {
+  return withPipePool(plan, 1, ([worker]) => usePage(worker.cdp, worker.sessionId));
 }
 
 
 async function capture(cdp, sessionId) {
   const shot = await cdp.send('Page.captureScreenshot',
-    {format: 'png', fromSurface: true, captureBeyondViewport: false}, sessionId);
+    {format: 'png', fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true}, sessionId);
   return Buffer.from(shot.data, 'base64');
 }
 
 
+// Deadlock-free sliding-window ordered pipe feeding one continuous FFmpeg
+// process in exact frame order (0 .. totalFrames-1). Any frame inside the
+// active window [next, next + windowSize) is accepted immediately without
+// blocking, strictly bounding memory to <= windowSize PNGs (~20-35 MB at 2K)
+// while guaranteeing the producer of `next` can never stall.
+function createOrderedPipe(ffmpeg, totalFrames, samples, workDir, expectedDims, windowSize = 32, onAbort = null) {
+  let next = 0;
+  const waiting = new Map();
+  let draining = false;
+  let failure = null;
+  const pressureWaiters = [];
+  let finishWaiter = null;
+  const startTime = performance.now();
+  let lastLog = startTime;
+
+  const wakeEligible = () => {
+    for (let i = pressureWaiters.length - 1; i >= 0; i--) {
+      if (pressureWaiters[i].frame < next + windowSize) {
+        const item = pressureWaiters.splice(i, 1)[0];
+        item.resolve();
+      }
+    }
+  };
+
+  const abort = error => {
+    if (failure) return;
+    failure = error;
+    while (pressureWaiters.length) pressureWaiters.shift().reject(error);
+    if (finishWaiter) {
+      const w = finishWaiter;
+      finishWaiter = null;
+      w.reject(error);
+    }
+    if (onAbort) {
+      try {onAbort(error);} catch {}
+    }
+  };
+  ffmpeg.stdin.on('error', abort);
+  ffmpeg.on('error', abort);
+  ffmpeg.on('exit', code => {if (code !== 0) abort(Error('FFmpeg exited: ' + code));});
+
+  function maybeLogProgress() {
+    if (totalFrames < 60) return;
+    const now = performance.now();
+    if (now - lastLog < 5000) return;
+    lastLog = now;
+    const elapsedSec = (now - startTime) / 1000;
+    const fps = next / Math.max(elapsedSec, 0.001);
+    const pct = ((next / totalFrames) * 100).toFixed(1);
+    const etaSec = (totalFrames - next) / Math.max(fps, 0.001);
+    const eta = etaSec >= 60 ? (etaSec / 60).toFixed(1) + 'm' : Math.round(etaSec) + 's';
+    console.error(`[render] ${next}/${totalFrames} (${pct}%) ${fps.toFixed(1)} fps ETA ${eta}`);
+  }
+
+  async function drain() {
+    if (draining) return;
+    draining = true;
+    try {
+      while (!failure && waiting.has(next)) {
+        const frame = next;
+        const buffer = waiting.get(frame);
+        waiting.delete(frame);
+        next++;
+        wakeEligible();
+        if (frame === 0 && expectedDims && (buffer.readUInt32BE(16) !== expectedDims[0] ||
+            buffer.readUInt32BE(20) !== expectedDims[1])) {
+          throw Error('Pipe frame ' + buffer.readUInt32BE(16) + 'x' + buffer.readUInt32BE(20) +
+            ' != ' + expectedDims[0] + 'x' + expectedDims[1]);
+        }
+        if (samples.has(frame)) {
+          await fs.writeFile(path.join(workDir, 'frame-' + frame + '.png'), buffer);
+        }
+        const ok = ffmpeg.stdin.write(buffer);
+        if (!ok) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => {ffmpeg.stdin.off('error', onErr); resolve();};
+            const onErr = err => {ffmpeg.stdin.off('drain', onDrain); reject(err);};
+            ffmpeg.stdin.once('drain', onDrain);
+            ffmpeg.stdin.once('error', onErr);
+          });
+        }
+        maybeLogProgress();
+      }
+    } catch (error) {
+      abort(error);
+    } finally {
+      draining = false;
+      if (!failure && waiting.has(next)) {
+        drain();
+      } else if (finishWaiter && (failure || (waiting.size === 0 && next === totalFrames))) {
+        const w = finishWaiter;
+        finishWaiter = null;
+        if (failure) w.reject(failure);
+        else w.resolve();
+      }
+    }
+  }
+
+  return {
+    get failed() {return Boolean(failure);},
+    get error() {return failure;},
+    get written() {return next;},
+    abort,
+    async push(frame, buffer) {
+      if (failure) throw failure;
+      while (!failure && frame >= next + windowSize) {
+        await new Promise((resolve, reject) => pressureWaiters.push({frame, resolve, reject}));
+      }
+      if (failure) throw failure;
+      waiting.set(frame, buffer);
+      drain();
+    },
+    async end() {
+      if (failure) throw failure;
+      if (waiting.size > 0 || draining || next < totalFrames) {
+        if (waiting.size > 0 || draining) {
+          await new Promise((resolve, reject) => {
+            finishWaiter = {resolve, reject};
+            drain();
+          });
+        }
+      }
+      if (failure) throw failure;
+      if (next !== totalFrames) throw Error('Incomplete frame stream: ' + next + '/' + totalFrames);
+      ffmpeg.stdin.end();
+      if (totalFrames >= 60) {
+        const elapsedSec = (performance.now() - startTime) / 1000;
+        console.error(`[render] done ${totalFrames} frames in ${elapsedSec.toFixed(1)}s (${(totalFrames / Math.max(elapsedSec, 0.001)).toFixed(1)} fps)`);
+      }
+    }
+  };
+}
+
+
 async function renderCdp(plan, args, samples) {
-  await withPipePage(plan, async (cdp, sessionId) => {
+  const workers = Math.max(1, Math.min(plan.concurrency || 1, plan.frames));
+  if (plan.frames >= 60) {
+    console.error(`[render] cdp-pipe starting ${workers} browser process(es) for ${plan.frames} frames`);
+  }
+  await withPipePool(plan, workers, async pool => {
     const ffmpeg = spawn(plan.ffmpeg, args, {stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true});
     const finished = once(ffmpeg, 'close');
     finished.catch(() => {});
-    let failure;
-    const abort = error => {failure = error; ffmpeg.kill();};
-    ffmpeg.stdin.on('error', abort);
-    ffmpeg.on('error', abort);
     const expected = [Math.round(plan.width * plan.scale), Math.round(plan.height * plan.scale)];
+    const pipe = createOrderedPipe(ffmpeg, plan.frames, samples, plan.work, expected,
+      Math.max(24, workers * 8), () => {if (ffmpeg.exitCode === null) ffmpeg.kill();});
+    let nextFrame = 0;
     try {
-      for (let frame = 0; frame < plan.frames; frame++) {
-        if (failure) throw failure;
-        await seek(cdp, sessionId, frame, plan.composition);
-        const buffer = await capture(cdp, sessionId);
-        if (frame === 0 && (buffer.readUInt32BE(16) !== expected[0] ||
-            buffer.readUInt32BE(20) !== expected[1])) {
-          throw Error('Pipe frame ' + buffer.readUInt32BE(16) + 'x' + buffer.readUInt32BE(20) +
-            ' != ' + expected[0] + 'x' + expected[1]);
+      await Promise.all(pool.map(async worker => {
+        while (!pipe.failed) {
+          const frame = nextFrame++;
+          if (frame >= plan.frames) return;
+          await seek(worker.cdp, worker.sessionId, frame, plan.composition);
+          const buffer = await capture(worker.cdp, worker.sessionId);
+          await pipe.push(frame, buffer);
         }
-        if (samples.has(frame)) {
-          await fs.writeFile(path.join(plan.work, 'frame-' + frame + '.png'), buffer);
-        }
-        await new Promise((resolve, reject) =>
-          ffmpeg.stdin.write(buffer, error => error ? reject(error) : resolve()));
-      }
-      ffmpeg.stdin.end();
+      }));
+      await pipe.end();
       const [code] = await finished;
-      if (code !== 0 || failure) throw failure || Error('FFmpeg exited: ' + code);
+      if (code !== 0 || pipe.failed) throw pipe.error || Error('FFmpeg exited: ' + code);
+    } catch (error) {
+      pipe.abort(error);
+      throw error;
     } finally {
       if (ffmpeg.exitCode === null) ffmpeg.kill();
     }
@@ -364,7 +563,7 @@ async function renderCdp(plan, args, samples) {
 
 async function run(plan) {
   const {bundle} = require('@remotion/bundler');
-  const {renderFrames, selectComposition} = require('@remotion/renderer');
+  const {renderFrames, selectComposition, makeCancelSignal} = require('@remotion/renderer');
   const args = encoderArgs(plan);
   const serveUrl = await bundle({entryPoint:plan.entry, publicDir:plan.publicDir,
     outDir:path.join(plan.work, 'bundle')});
@@ -378,36 +577,54 @@ async function run(plan) {
   const child = spawn(plan.ffmpeg, args, {stdio:['pipe','ignore','inherit'], windowsHide:true});
   const finished = once(child, 'close');
   finished.catch(() => {});
-  // Remotion may finish concurrent frames out of order. Each worker holds at most one PNG.
-  let next = 0;
-  const waiting = new Map();
-  let failure;
-  function abort(error) {
-    failure = error;
-    for (const waiter of waiting.values()) waiter.reject(error);
-    waiting.clear();
+  const requested = Math.max(1, plan.concurrency || 1);
+  // Single-browser renderFrames bottlenecks on one Chromium screenshot/PNG
+  // encoder thread (~15 fps at 2K). Fanning out across independent Chromium
+  // browser processes (striped in lockstep into one ordered FFmpeg pipe)
+  // scales linearly to ~35-40 fps with zero segment-concatenation artifacts.
+  const browsers = plan.frames < 16 ? 1 : Math.min(requested, plan.frames);
+  const tabsPerBrowser = browsers === 1 ? requested : (browsers <= 4 ? 2 : 1);
+  const chromiumOptions = process.env.VIBE_DISABLE_GPU === '1'
+    ? {flags: {'disable-gpu': true}}
+    : {flags: {'disable-gpu-rasterization': true}};
+  const signals = Array.from({length: browsers}, () => makeCancelSignal());
+  const pipe = createOrderedPipe(child, plan.frames, samples, plan.work, null,
+    Math.max(24, browsers * tabsPerBrowser * 6), () => {
+      for (const s of signals) {try {s.cancel();} catch {}}
+      if (child.exitCode === null) child.kill();
+    });
+  if (plan.frames >= 60) {
+    console.error(`[render] remotion starting ${browsers} browser process(es) x ${tabsPerBrowser} tab(s) for ${plan.frames} frames`);
   }
-  child.stdin.on('error', abort);
-  child.on('error', abort);
-  child.on('exit', code => {if (code !== 0) abort(Error('FFmpeg exited: ' + code));});
   try {
-    await renderFrames({serveUrl, composition, inputProps:plan.inputProps, outputDir:null, imageFormat:'png',
-      scale:plan.scale, concurrency:plan.concurrency, muted:true, onStart:()=>{}, onFrameUpdate:()=>{},
-      onFrameBuffer:async (buffer, frame) => {
-        if (failure) throw failure;
-        if (frame !== next) await new Promise((resolve,reject)=>waiting.set(frame,{resolve,reject}));
-        if (failure) throw failure;
-        if (samples.has(frame)) await fs.writeFile(path.join(plan.work, 'frame-' + frame + '.png'), buffer);
-        await new Promise((resolve,reject)=>child.stdin.write(buffer, err=>err ? reject(err) : resolve()));
-        next++;
-        waiting.get(next)?.resolve();
-        waiting.delete(next);
-      }});
-    child.stdin.end();
+    if (browsers === 1) {
+      await renderFrames({serveUrl, composition, inputProps:plan.inputProps, outputDir:null, imageFormat:'png',
+        scale:plan.scale, concurrency:tabsPerBrowser, muted:true, chromiumOptions,
+        cancelSignal:signals[0].cancelSignal, onStart:()=>{}, onFrameUpdate:()=>{},
+        onFrameBuffer:async (buffer, frame) => {
+          await pipe.push(frame, buffer);
+        }});
+    } else {
+      const buckets = Array.from({length: browsers}, () => []);
+      for (let frame = 0; frame < plan.frames; frame++) {
+        buckets[frame % browsers].push(frame);
+      }
+      await Promise.all(buckets.map((frames, idx) => renderFrames({
+        serveUrl, composition, inputProps:plan.inputProps, outputDir:null, imageFormat:'png',
+        scale:plan.scale, concurrency:tabsPerBrowser, muted:true, frames, chromiumOptions,
+        cancelSignal:signals[idx].cancelSignal, onStart:()=>{}, onFrameUpdate:()=>{},
+        onFrameBuffer:async (buffer, frame) => {
+          await pipe.push(frame, buffer);
+        }})));
+    }
+    await pipe.end();
     const [code] = await finished;
-    if (code !== 0 || next !== plan.frames) throw Error('Incomplete frame stream');
+    if (code !== 0 || pipe.failed) throw pipe.error || Error('Incomplete frame stream');
+  } catch (error) {
+    pipe.abort(error);
+    throw error;
   } finally {
-    abort(Error('Renderer stopped'));
+    pipe.abort(Error('Renderer stopped'));
     if (child.exitCode === null) child.kill();
   }
 }
@@ -448,7 +665,7 @@ async function main() {
   }
 }
 
-module.exports = {encoderArgs, probeLoopback, withPipePage, evaluate, seek, capture};
+module.exports = {encoderArgs, probeLoopback, withPipePage, withPipePool, createOrderedPipe, evaluate, seek, capture};
 if (require.main === module) {
   main().catch(error => {
     console.error(error);

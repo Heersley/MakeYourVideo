@@ -387,7 +387,7 @@ def finish(ep, work, visual_note):
         shutil.copyfile(work/filename, archive/filename)
     for filename in ("episode.py","delivery_check.py","render_episode.cjs","check_entry.cjs","decoder_check.py",
                      "bgm_common.py","bgm_analyze.py","mix_bgm.py","profile_loader.py","core_snapshot.py",
-                     "evidence_kit.py","collect_evidence.cjs","env.example.json"):
+                     "evidence_kit.py","collect_evidence.cjs","review_board.py","env.example.json"):
         shutil.copyfile(ROOT/"tools"/filename,archive/filename)
     shutil.copytree(ROOT/"tools/profiles",archive/"profiles",dirs_exist_ok=True)
     shutil.copytree(ROOT/"tools/contracts",archive/"contracts",dirs_exist_ok=True)

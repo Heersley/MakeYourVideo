@@ -16,7 +16,7 @@ function load(name) {
   return mod.exports;
 }
 const {frameClock} = load('clock.ts');
-const {characterState, needsMicrospace, TextLifecycle} = load('TextLifecycle.tsx');
+const {characterState, needsMicrospace, textSize, TextLifecycle} = load('TextLifecycle.tsx');
 const {stageDesign, stageTokens} = load('tokens.ts');
 const {StageBase} = load('StageBase.tsx');
 const score = {fps: 60, alignClimaxSec: 7, beats: [0, 5].map((s, i) => ({
@@ -59,7 +59,13 @@ test('breathing type: lead, opacity-only entrance, stable reading, independent t
   assert.equal(needsMicrospace('1', '2'), false);
   const html = renderToStaticMarkup(React.createElement(TextLifecycle, {clock:clock(380), x:1.7}));
   for (const expected of ['data-holding="true"', 'data-beat-id="2"', 'margin-left:0.15em', 'left:2px',
-                          'font-size:104px', 'font-size:76px']) assert.ok(html.includes(expected), expected);
+                          'align-items:center', 'width:100%', 'font-size:104px', 'font-size:76px']) {
+    assert.ok(html.includes(expected), expected);
+  }
+  const leftHtml = renderToStaticMarkup(React.createElement(TextLifecycle, {clock:clock(380), x:10, align:'left'}));
+  assert.ok(leftHtml.includes('align-items:flex-start'));
+  assert.deepEqual([textSize(7, false), textSize(9, false), textSize(10, false), textSize(12, false)],
+                   [104, 96, 88, 76]);
 });
 
 test('stage tokens follow profile and preserve stationary slots', () => {
@@ -67,12 +73,21 @@ test('stage tokens follow profile and preserve stationary slots', () => {
   p.hard.visual.safeZone[0] = 140;
   const t = stageTokens(p, 'keynote_light', {...stageDesign, strokes:{L1:6, L2:4, L3:3}});
   assert.equal(t.left, 140);
+  assert.equal(t.centerX, 720);
+  assert.equal(t.frameLeft, 228);
+  assert.equal(t.frameRight, 1212);
+  assert.equal(t.frameWidth, 984);
   assert.equal(t.strokes.L3, 3);
   assert.throws(() => stageTokens(p, 'studio_dark', {...stageDesign, strokes:{L1:6, L2:4, L3:2}}));
   const html = renderToStaticMarkup(React.createElement(StageBase, {tokens:t, headline:'HEAD', labels:'LABEL',
     stage:'GEOMETRY', readout:'READOUT', cameraTransform:'scale(1.02)'}));
+  assert.ok(html.includes('data-vibe-center-x="720"'));
+  assert.ok(html.includes('left:228px;top:240px;width:984px'));
   assert.match(html, /transform:scale\(1\.02\)">GEOMETRY<\/div><div[^>]*>LABEL/);
   assert.ok(html.indexOf('HEAD') < html.indexOf('scale(1.02)') && html.indexOf('READOUT') > html.indexOf('LABEL'));
+  const safeHtml = renderToStaticMarkup(React.createElement(StageBase, {tokens:t, bounds:'safe',
+    headline:'HEAD', stage:'GEOMETRY'}));
+  assert.ok(safeHtml.includes('left:140px;top:240px;width:1072px'));
 });
 
 test('offline faces include both Noto OTF weights and reject missing declared files', async () => {

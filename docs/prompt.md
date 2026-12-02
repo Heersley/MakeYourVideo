@@ -17,7 +17,7 @@
    转场和高潮点；确认所用制作档案（默认 vibe-3.3，确需单幕时长例外时选用 vibe-3.4 并写明 overrides）。
 3. 若具备本地工作区写权限：策划定稿后直接将 facts_and_sources.md、beats.json、初始 src/manifest.json
    与完整单期制作方案 src/plan.md（含视觉世界观、色板版式、逐幕演法、常量与立体声音色方案，要求
-   Render 从本期 src/vendor/vibe/ 导入固定的 core/vibe 1.2.0 并用 evidence_kit 取证）写入本期目录。
+   Render 从本期 src/vendor/vibe/ 导入固定的 core/vibe 1.3.0 并用 evidence_kit 取证）写入本期目录。
    若无磁盘权限（网页对话）：输出可直接保存为上述文件与 src/plan.md 的完整正文。
 4. 落盘后停等导演确认开渲：
    - 若在支持子 Agent 的单窗口自动流中，获确认后按 .agents/skills/produce-episode/SKILL.md
