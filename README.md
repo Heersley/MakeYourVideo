@@ -16,16 +16,16 @@ flowchart TB
     S["Render 子 Agent · ship<br/>原生 2K@60fps 流式编码、终混、六项验收与归档"]
     V["Verifier 子 Agent（独立只读）<br/>verify 复验、目视核查封面与联系表"]
     O["交付物<br/>成片、封面、联系表与验收证据"]
-    U -->|"确认选题与策划"| A
+    U -->|"选题或制作指令"| A
     A -->|"落盘 src/plan.md 自动派发"| P
-    P -->|"回传样片与静图自检"| U
+    P -->|"样片与审片页"| U
     U -->|"review 签字放行"| S
     S --> O
     O -->|"自动触发只读复检"| V
     V -->|"呈交 delivery 终审"| U
 ```
 
-不再需要常驻独立的运维 Agent；公共工具（`tools/`）、制作档案（`tools/profiles/`）与共享底座（`core/vibe/`）按需在单独维护会话迭代。各角色的自动编排、交接与返工方式见[协作流程](docs/PROCESS.md)。
+不再需要常驻独立的运维 Agent；公共工具（`tools/`）、制作档案（`tools/profiles/`）与共享底座（`core/vibe/`）按需在单独维护会话迭代。各角色的自动编排、交接与返工方式见[单片流程](docs/PROCESS.md)。
 
 ## How to Use
 
@@ -39,10 +39,10 @@ flowchart TB
 | [`.agents/skills/`](.agents/skills/produce-episode/SKILL.md) | 内置三份标准 Agent Skills（[`produce-episode`](.agents/skills/produce-episode/SKILL.md)、[`render-episode`](.agents/skills/render-episode/SKILL.md)、[`verify-episode`](.agents/skills/verify-episode/SKILL.md)），支持子 Agent 编排的客户端克隆后开箱即用。 |
 | [`.agents/hooks.json`](.agents/hooks.json) | 宿主级 `PreToolUse` 安全钩子：对 `episode.py approve` 强制 `force_ask` 人工弹窗确认（防 Agent 绕过自签），对 `git gc` / `git prune` 直接 `deny` 拦截。 |
 | [`docs/AGENTS.md`](docs/AGENTS.md) | 单期制作约定（交付归档的规则快照）。规定单期边界、事实和素材授权要求以及两处人工确认。 |
-| [`docs/prompt.md`](docs/prompt.md) | 策划模板。在本地工作区可直接落盘 `src/plan.md` 等策划文件；在无磁盘权限的网页 LLM 中也可输出完整方案正文。 |
-| [`docs/PROCESS.md`](docs/PROCESS.md) | 协作与返工手册。说明单窗口自动流、跨会话 `src/plan.md` 磁盘交接、以及 `handoff` / `resolve` 返工记录方式。 |
-| [`docs/STYLE_B_SILENT_VIBE.md`](docs/STYLE_B_SILENT_VIBE.md) | 策划设计分幕、渲染编写画面、人工审片时读。定义画面、音效、阅读窗和视觉取证要求。 |
-| [`docs/PRODUCTION.md`](docs/PRODUCTION.md) | 实际操作时打开。查单期目录、清单、快审、全片、验收和交付命令。 |
+| [`docs/prompt.md`](docs/prompt.md) | 选题与策划模板。一句话即可说明题目和范围；支持本地工作区与无磁盘权限的网页对话。 |
+| [`docs/PROCESS.md`](docs/PROCESS.md) | 单片制作流程。说明讨论/策划/直出样片的范围、两处审片确认及修改与接手方式。 |
+| [`docs/STYLE_B_SILENT_VIBE.md`](docs/STYLE_B_SILENT_VIBE.md) | 无声科普视听规范。分硬性标准、默认风格、专项规则（含数学排版）、专项动效与六项验收。 |
+| [`docs/PRODUCTION.md`](docs/PRODUCTION.md) | 单片操作手册。查七件交付、清单、快照、例外、快审、成片、`seam` 容差与后台托管。 |
 | [字体清单](assets/fonts/FONT-NOTICE.md)、[配乐说明](assets/bgm/README.md) | 准备素材时读。分别核对字体文件名、配乐授权、节拍分析和清单字段。 |
 | [示例事实文件](examples/diameter/facts_and_sources.md) | 写自己的 `facts_and_sources.md` 时参考。逐项记录上屏论断、推导、一手出处和素材授权。 |
 
@@ -54,8 +54,8 @@ flowchart TB
 
 克隆仓库后直接打开项目根，`.agents/skills/` 会被自动发现，**一集片子只开一个主对话**（下一集新开会话）：
 
-1. **主对话（总控 + Architect）**：直接说「开新片：<选题>」，主对话按 [`produce-episode`](.agents/skills/produce-episode/SKILL.md) 陪你核查一手来源、设计分幕，并将 `facts_and_sources.md`、`beats.json`、`src/manifest.json` 与单期方案 **`src/plan.md`** 落盘到本期目录。
-2. **自动派发 Render 子 Agent**：你在同一窗口回复确认开渲后，主对话自动拉起全新隔离上下文的满血 `self` 子 Agent（按 [`render-episode`](.agents/skills/render-episode/SKILL.md) 执行），完成底座快照、Remotion 视觉/音效/取证代码编写、`preview` 与静图自检，自动回传样片供你审看——全程免手动开第二窗口、免复制粘贴提示词。
+1. **主对话（总控 + Architect）**：直接说「开新片：<选题>」或「直接做一期：<选题>」。主对话按 [`produce-episode`](.agents/skills/produce-episode/SKILL.md) 核查一手来源、设计分幕并落盘 `facts_and_sources.md`、`beats.json`、`src/manifest.json` 与 `src/plan.md`。已明确要求制作时，核查通过后直接制作样片。
+2. **自动派发 Render 子 Agent**：主对话拉起全新隔离上下文的满血 `self` 子 Agent（按 [`render-episode`](.agents/skills/render-episode/SKILL.md) 执行），完成底座快照、Remotion 视觉/音效/取证代码编写、`preview` 与自检，默认向你呈交「播放样片」与「打开审片页」两个入口——全程免手动开第二窗口、免复制粘贴提示词。
 3. **同窗口 `review` 返工与 `ship`**：提修改意见时，主对话登记 `handoff` 并直接发回**同一个待命中的 Render 子 Agent** 定点修复；确认样片后，主对话登记 `review` 并自动通知其运行 `ship`。
 4. **自动拉起只读 Verifier 子 Agent**：`ship` 完成后主对话自动拉起独立只读子 Agent（按 [`verify-episode`](.agents/skills/verify-episode/SKILL.md) 执行 `verify` 与目视复核），全绿后呈交你在同一窗口确认 `delivery`。
 
